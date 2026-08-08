@@ -14,6 +14,7 @@ import importlib
 import sys
 import time
 import types
+from typing import Any
 
 import pytest
 
@@ -76,6 +77,43 @@ class ClarifyThenToolAgent:
         return {"final_response": "done", "messages": [], "api_calls": 1}
 
 
+class ClarifyOriginAgent:
+    """Invokes the gateway clarify callback once and returns its answer."""
+
+    def __init__(self, **kwargs):
+        self.tools = []
+        self.clarify_callback = lambda question, choices: ""
+
+    def run_conversation(self, message, conversation_history=None, task_id=None):
+        answer = self.clarify_callback("Pick one", ["alpha", "beta"])
+        return {"final_response": answer, "messages": [], "api_calls": 1}
+
+
+class ClarifyOriginCaptureAdapter(ProgressCaptureAdapter):
+    def __init__(self):
+        super().__init__(platform=Platform.TELEGRAM)
+        self.captured_origin = None
+        self.captured_session_key = None
+
+    async def send_clarify(
+        self,
+        chat_id,
+        question,
+        choices,
+        clarify_id,
+        session_key,
+        metadata=None,
+    ) -> SendResult:
+        from tools import clarify_gateway as cm
+
+        with cm._lock:
+            entry = cm._entries[clarify_id]
+            self.captured_origin = dict(entry.origin) if entry.origin is not None else None
+            self.captured_session_key = entry.session_key
+        cm.resolve_gateway_clarify(clarify_id, "alpha")
+        return SendResult(success=True, message_id="clarify-1")
+
+
 def _make_runner(adapter):
     gateway_run = importlib.import_module("gateway.run")
     GatewayRunner = gateway_run.GatewayRunner
@@ -99,7 +137,11 @@ def _make_runner(adapter):
     return runner
 
 
-def _install_fakes(monkeypatch, mode):
+def _install_fakes(
+    monkeypatch,
+    mode,
+    agent_cls: type[Any] = ClarifyThenToolAgent,
+):
     monkeypatch.setenv("HERMES_TOOL_PROGRESS_MODE", mode)
 
     fake_dotenv = types.ModuleType("dotenv")
@@ -107,7 +149,7 @@ def _install_fakes(monkeypatch, mode):
     monkeypatch.setitem(sys.modules, "dotenv", fake_dotenv)
 
     fake_run_agent = types.ModuleType("run_agent")
-    fake_run_agent.AIAgent = ClarifyThenToolAgent
+    setattr(fake_run_agent, "AIAgent", agent_cls)
     monkeypatch.setitem(sys.modules, "run_agent", fake_run_agent)
     import tools.terminal_tool  # noqa: F401 — register terminal emoji
 
@@ -154,3 +196,42 @@ async def test_clarify_tool_never_renders_progress_bubble(monkeypatch, tmp_path,
     assert "Asking" not in all_content
     # The unrelated terminal tool still renders progress normally.
     assert "pwd" in all_content
+
+
+@pytest.mark.asyncio
+async def test_gateway_registers_clarify_with_full_telegram_origin(monkeypatch, tmp_path):
+    adapter = ClarifyOriginCaptureAdapter()
+    runner = _make_runner(adapter)
+    gateway_run = _install_fakes(
+        monkeypatch,
+        "off",
+        agent_cls=ClarifyOriginAgent,
+    )
+    monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
+
+    source = SessionSource(
+        platform=Platform.TELEGRAM,
+        chat_id="12345",
+        chat_type="supergroup",
+        user_id="777",
+        thread_id="55",
+    )
+    session_key = "agent:main:telegram:group:12345:topic:55:user:777"
+
+    result = await runner._run_agent(
+        message="hello",
+        context_prompt="",
+        history=[],
+        source=source,
+        session_id="sess-clarify-origin",
+        session_key=session_key,
+    )
+
+    assert result["final_response"] == "alpha"
+    assert adapter.captured_session_key == session_key
+    assert adapter.captured_origin == {
+        "platform": "telegram",
+        "chat_id": "12345",
+        "thread_id": "55",
+        "user_id": "777",
+    }

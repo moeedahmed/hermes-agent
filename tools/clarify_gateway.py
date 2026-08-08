@@ -35,7 +35,7 @@ import logging
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Mapping, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +52,9 @@ class _ClarifyEntry:
     question: str
     choices: Optional[List[str]]
     multi_select: bool = False
+    # Optional strict callback origin. ``None`` preserves compatibility for
+    # non-native/legacy callers; Telegram registers all four available fields.
+    origin: Optional[Dict[str, Optional[str]]] = None
     event: threading.Event = field(default_factory=threading.Event)
     response: Optional[str] = None
     awaiting_text: bool = False  # set when user picked "Other" or clarify is open-ended
@@ -64,6 +67,48 @@ class _ClarifyEntry:
             "choices": list(self.choices) if self.choices else None,
             "multi_select": bool(self.multi_select),
         }
+
+
+@dataclass(frozen=True)
+class ClarifyActionResult:
+    """Result of a strict, origin-bound clarify callback action."""
+
+    status: str
+    response: Optional[str] = None
+
+
+_ORIGIN_KEYS = ("platform", "chat_id", "thread_id", "user_id")
+
+
+def _normalize_origin(
+    origin: Optional[Mapping[str, object]],
+) -> Optional[Dict[str, Optional[str]]]:
+    """Copy known origin fields while preserving an explicit ``None`` lane."""
+    if origin is None:
+        return None
+    return {
+        key: None if origin[key] is None else str(origin[key])
+        for key in _ORIGIN_KEYS
+        if key in origin
+    }
+
+
+def _matches_origin(
+    entry: _ClarifyEntry,
+    *,
+    session_key: str,
+    origin: Optional[Mapping[str, object]],
+) -> bool:
+    """Fail closed unless session and every registered origin field match."""
+    if entry.session_key != session_key or entry.origin is None:
+        return False
+    actual = _normalize_origin(origin)
+    if actual is None:
+        return False
+    return all(
+        key in actual and actual[key] == expected
+        for key, expected in entry.origin.items()
+    )
 
 
 _lock = threading.RLock()
@@ -83,6 +128,8 @@ def register(
     question: str,
     choices: Optional[List[str]],
     multi_select: bool = False,
+    *,
+    origin: Optional[Mapping[str, object]] = None,
 ) -> _ClarifyEntry:
     """Register a pending clarify request and return the entry.
 
@@ -95,6 +142,7 @@ def register(
         question=question,
         choices=list(choices) if choices else None,
         multi_select=bool(multi_select) and bool(choices),
+        origin=_normalize_origin(origin),
         # Open-ended (no choices) → next message IS the response, no buttons needed.
         awaiting_text=not bool(choices),
     )
@@ -174,6 +222,57 @@ def resolve_gateway_clarify(clarify_id: str, response: str) -> bool:
     entry.response = str(response) if response is not None else ""
     entry.event.set()
     return True
+
+
+def resolve_gateway_clarify_choice(
+    clarify_id: str,
+    choice_index: int,
+    *,
+    session_key: str,
+    origin: Optional[Mapping[str, object]],
+) -> ClarifyActionResult:
+    """Atomically validate origin/index and resolve a native choice callback.
+
+    Unlike :func:`resolve_gateway_clarify`, this strict primitive rejects
+    unbound entries, mismatched sessions/origins, and indices outside the
+    choices registered for the prompt. Other platforms keep using the legacy
+    resolver and are unaffected.
+    """
+    with _lock:
+        entry = _entries.get(clarify_id)
+        if entry is None or entry.event.is_set():
+            return ClarifyActionResult("missing")
+        if not _matches_origin(entry, session_key=session_key, origin=origin):
+            return ClarifyActionResult("origin_mismatch")
+        if (
+            isinstance(choice_index, bool)
+            or not isinstance(choice_index, int)
+            or not entry.choices
+            or not 0 <= choice_index < len(entry.choices)
+        ):
+            return ClarifyActionResult("invalid_choice")
+
+        response = str(entry.choices[choice_index])
+        entry.response = response
+        entry.event.set()
+        return ClarifyActionResult("resolved", response)
+
+
+def mark_awaiting_text_for_origin(
+    clarify_id: str,
+    *,
+    session_key: str,
+    origin: Optional[Mapping[str, object]],
+) -> ClarifyActionResult:
+    """Enter ``Other`` text mode only for the prompt's registered origin."""
+    with _lock:
+        entry = _entries.get(clarify_id)
+        if entry is None or entry.event.is_set():
+            return ClarifyActionResult("missing")
+        if not _matches_origin(entry, session_key=session_key, origin=origin):
+            return ClarifyActionResult("origin_mismatch")
+        entry.awaiting_text = True
+        return ClarifyActionResult("awaiting_text")
 
 
 def get_pending_for_session(

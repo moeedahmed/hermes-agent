@@ -73,6 +73,185 @@ class TestClarifyPrimitive:
         assert pending.clarify_id == "id3b"
 
 
+    def test_resolve_text_response_maps_numeric_choice(self):
+        """Typed numbers should resolve to the canonical choice string."""
+        from tools import clarify_gateway as cm
+
+        cm.register("id3c", "sk3c", "Pick", ["X", "Y"])
+        assert cm.resolve_text_response_for_session("sk3c", "2") is True
+        assert cm.wait_for_response("id3c", timeout=0.1) == "Y"
+
+    def test_resolve_text_response_accepts_custom_other_text(self):
+        """Arbitrary typed text should resolve as a custom Other answer when awaiting_text is True."""
+        from tools import clarify_gateway as cm
+
+        cm.register("id3d", "sk3d", "Pick", ["X", "Y"])
+        # Flip to text-capture mode (user picked "Other")
+        cm.mark_awaiting_text("id3d")
+        custom = "None of those are valid options"
+        assert cm.resolve_text_response_for_session("sk3d", custom) is True
+        assert cm.wait_for_response("id3d", timeout=0.1) == custom
+
+    def test_resolve_text_rejects_arbitrary_prose_for_native_multi_choice(self):
+        """Native interactive multi-choice clarifies reject arbitrary prose unless awaiting_text is True."""
+        from tools import clarify_gateway as cm
+
+        # Native multi-choice (buttons, not awaiting text)
+        cm.register("id-strict", "sk-strict", "Pick one", ["A", "B", "C"])
+
+        # Arbitrary prose should be rejected
+        assert cm.resolve_text_response_for_session("sk-strict", "just checking the visual UI") is False
+        assert cm.resolve_text_response_for_session("sk-strict", "present 3 buttons") is False
+
+        # Numeric choices should still work
+        assert cm.resolve_text_response_for_session("sk-strict", "2") is True
+        assert cm.wait_for_response("id-strict", timeout=0.1) == "B"
+
+        # Exact label match should still work
+        cm.register("id-strict2", "sk-strict2", "Pick", ["Option Alpha", "Option Beta"])
+        assert cm.resolve_text_response_for_session("sk-strict2", "Option Alpha") is True
+        assert cm.wait_for_response("id-strict2", timeout=0.1) == "Option Alpha"
+
+    def test_text_fallback_mode_allows_any_text(self):
+        """Text fallback mode (after base send_clarify calls mark_awaiting_text) accepts any text."""
+        from tools import clarify_gateway as cm
+
+        entry = cm.register("id-tf", "sk-tf", "Pick one", ["A", "B", "C"])
+        assert entry.awaiting_text is False
+
+        # Simulate base send_clarify calling mark_awaiting_text
+        cm.mark_awaiting_text("id-tf")
+        assert entry.awaiting_text is True
+
+        # Now arbitrary text is accepted
+        custom = "I choose a custom answer"
+        assert cm.resolve_text_response_for_session("sk-tf", custom) is True
+        assert cm.wait_for_response("id-tf", timeout=0.1) == custom
+
+        # Numeric choices also work
+        cm.register("id-tf2", "sk-tf2", "Pick", ["X", "Y"])
+        cm.mark_awaiting_text("id-tf2")
+        assert cm.resolve_text_response_for_session("sk-tf2", "1") is True
+        assert cm.wait_for_response("id-tf2", timeout=0.1) == "X"
+
+    def test_other_button_flips_to_text_mode(self):
+        """mark_awaiting_text makes get_pending_for_session find the entry."""
+        from tools import clarify_gateway as cm
+
+        cm.register("id4", "sk4", "Pick", ["X", "Y"])
+        assert cm.get_pending_for_session("sk4") is None
+
+        flipped = cm.mark_awaiting_text("id4")
+        assert flipped is True
+
+        pending = cm.get_pending_for_session("sk4")
+        assert pending is not None
+        assert pending.clarify_id == "id4"
+
+    def test_mark_awaiting_text_unknown_id(self):
+        """mark_awaiting_text on a non-existent id returns False."""
+        from tools import clarify_gateway as cm
+
+        assert cm.mark_awaiting_text("nope") is False
+
+    def test_timeout_returns_none(self):
+        """wait_for_response returns None when no resolve fires within the timeout."""
+        from tools import clarify_gateway as cm
+
+        cm.register("id5", "sk5", "Q?", ["A"])
+        result = cm.wait_for_response("id5", timeout=0.2)
+        assert result is None
+
+    def test_resolve_unknown_id_returns_false(self):
+        """resolve_gateway_clarify is idempotent on unknown ids."""
+        from tools import clarify_gateway as cm
+
+        assert cm.resolve_gateway_clarify("nope", "anything") is False
+
+    def test_origin_bound_choice_resolves_only_for_same_origin(self):
+        from tools import clarify_gateway as cm
+
+        origin = {
+            "platform": "telegram",
+            "chat_id": "123",
+            "thread_id": "45",
+            "user_id": "678",
+        }
+        entry = cm.register(
+            "id-origin",
+            "sk-origin",
+            "Pick",
+            ["A", "B"],
+            origin=origin,
+        )
+
+        mismatch = cm.resolve_gateway_clarify_choice(
+            "id-origin",
+            0,
+            session_key="sk-origin",
+            origin={**origin, "user_id": "other"},
+        )
+        assert mismatch.status == "origin_mismatch"
+        assert entry.event.is_set() is False
+
+        resolved = cm.resolve_gateway_clarify_choice(
+            "id-origin",
+            1,
+            session_key="sk-origin",
+            origin=origin,
+        )
+        assert resolved.status == "resolved"
+        assert resolved.response == "B"
+        assert entry.event.is_set() is True
+
+    def test_origin_bound_choice_rejects_wrong_session_and_out_of_range_index(self):
+        from tools import clarify_gateway as cm
+
+        origin = {
+            "platform": "telegram",
+            "chat_id": "123",
+            "thread_id": None,
+            "user_id": "678",
+        }
+        entry = cm.register(
+            "id-index",
+            "sk-origin",
+            "Pick",
+            ["A"],
+            origin=origin,
+        )
+
+        wrong_session = cm.resolve_gateway_clarify_choice(
+            "id-index",
+            0,
+            session_key="sk-other",
+            origin=origin,
+        )
+        assert wrong_session.status == "origin_mismatch"
+
+        for invalid_index in (-1, 1):
+            out_of_range = cm.resolve_gateway_clarify_choice(
+                "id-index",
+                invalid_index,
+                session_key="sk-origin",
+                origin=origin,
+            )
+            assert out_of_range.status == "invalid_choice"
+            assert entry.response is None
+            assert entry.event.is_set() is False
+
+    def test_resolve_after_wait_completes_is_noop(self):
+        """A late resolve on a finished entry doesn't blow up."""
+        from tools import clarify_gateway as cm
+
+        cm.register("id6", "sk6", "Q?", ["A"])
+        # Time out, entry gets cleaned up
+        cm.wait_for_response("id6", timeout=0.1)
+        # Late button click — should not raise
+        result = cm.resolve_gateway_clarify("id6", "A")
+        assert result is False
+
+
     def test_clear_session_cancels_pending_entries(self):
         """clear_session unblocks blocked threads with empty response."""
         from tools import clarify_gateway as cm

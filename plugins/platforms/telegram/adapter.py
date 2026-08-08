@@ -939,6 +939,34 @@ class TelegramAdapter(BasePlatformAdapter):
             return {}
         return {"disable_notification": True}
 
+    @staticmethod
+    def _callback_session_source(
+        user_id: str,
+        *,
+        chat_id: Optional[str] = None,
+        chat_type: Optional[str] = None,
+        thread_id: Optional[str] = None,
+        user_name: Optional[str] = None,
+    ):
+        """Build the canonical gateway source for a Telegram callback query."""
+        from gateway.session import SessionSource
+
+        normalized_user_id = str(user_id or "").strip()
+        normalized_chat_type = str(chat_type or "dm").strip().lower() or "dm"
+        if normalized_chat_type == "private":
+            normalized_chat_type = "dm"
+        elif normalized_chat_type == "supergroup":
+            normalized_chat_type = "forum" if thread_id is not None else "group"
+
+        return SessionSource(
+            platform=Platform.TELEGRAM,
+            chat_id=str(chat_id or normalized_user_id),
+            chat_type=normalized_chat_type,
+            user_id=normalized_user_id,
+            user_name=str(user_name).strip() if user_name else None,
+            thread_id=str(thread_id) if thread_id is not None else None,
+        )
+
     def _is_callback_user_authorized(
         self,
         user_id: str,
@@ -957,21 +985,12 @@ class TelegramAdapter(BasePlatformAdapter):
         auth_fn = getattr(runner, "_is_user_authorized", None)
         if callable(auth_fn):
             try:
-                from gateway.session import SessionSource
-
-                normalized_chat_type = str(chat_type or "dm").strip().lower() or "dm"
-                if normalized_chat_type == "private":
-                    normalized_chat_type = "dm"
-                elif normalized_chat_type == "supergroup":
-                    normalized_chat_type = "forum" if thread_id is not None else "group"
-
-                source = SessionSource(
-                    platform=Platform.TELEGRAM,
-                    chat_id=str(chat_id or normalized_user_id),
-                    chat_type=normalized_chat_type,
-                    user_id=normalized_user_id,
-                    user_name=str(user_name).strip() if user_name else None,
-                    thread_id=str(thread_id) if thread_id is not None else None,
+                source = self._callback_session_source(
+                    normalized_user_id,
+                    chat_id=chat_id,
+                    chat_type=chat_type,
+                    thread_id=thread_id,
+                    user_name=user_name,
                 )
                 return bool(auth_fn(source))
             except Exception:
@@ -5731,7 +5750,47 @@ class TelegramAdapter(BasePlatformAdapter):
                 )
             )
 
-            msg = await self._send_message_with_thread_fallback(**kwargs)
+            try:
+                msg = await self._send_message_with_thread_fallback(**kwargs)
+            except Exception as keyboard_exc:
+                if not choices:
+                    raise
+
+                # A native keyboard is an enhancement, not a delivery
+                # requirement. Retry once without reply_markup, preserving the
+                # exact chat/topic/reply routing kwargs from the first attempt.
+                logger.warning(
+                    "[%s] clarify inline keyboard send failed; retrying as numbered text: %s",
+                    self.name,
+                    _redact_telegram_error_text(keyboard_exc),
+                )
+                fallback_kwargs = dict(kwargs)
+                fallback_kwargs.pop("reply_markup", None)
+                fallback_kwargs["text"] = (
+                    f"{text}\n\n<i>Reply with a number, or type another answer.</i>"
+                )
+                msg = await self._send_message_with_thread_fallback(**fallback_kwargs)
+
+                # The numbered prompt accepts typed numbers, exact labels, or
+                # a custom answer through the existing gateway text intercept.
+                try:
+                    from tools.clarify_gateway import mark_awaiting_text
+
+                    armed = mark_awaiting_text(clarify_id)
+                except Exception as mark_exc:
+                    armed = False
+                    logger.warning(
+                        "[%s] failed to arm clarify text fallback: %s",
+                        self.name,
+                        mark_exc,
+                    )
+                if not armed:
+                    logger.warning(
+                        "[%s] clarify text fallback was delivered after its pending entry disappeared (id=%s)",
+                        self.name,
+                        clarify_id,
+                    )
+
             self._clarify_state[clarify_id] = session_key
             return SendResult(success=True, message_id=str(msg.message_id))
         except Exception as e:
@@ -6650,22 +6709,97 @@ class TelegramAdapter(BasePlatformAdapter):
                     return
 
                 user_display = getattr(query.from_user, "first_name", "User")
+                try:
+                    callback_source = self._callback_session_source(
+                        caller_id,
+                        chat_id=query_chat_id,
+                        chat_type=(
+                            str(query_chat_type)
+                            if query_chat_type is not None
+                            else None
+                        ),
+                        thread_id=(
+                            str(query_thread_id)
+                            if query_thread_id is not None
+                            else None
+                        ),
+                        user_name=query_user_name,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "[%s] could not build clarify callback source: %s",
+                        self.name,
+                        exc,
+                    )
+                    await query.answer(text="⛔ This prompt could not be validated.")
+                    return
+
+                # When attached to a gateway runner, derive the callback's
+                # current canonical session and compare it with the session
+                # that sent the prompt. This catches a stale button tapped
+                # after a same-chat session boundary.
+                runner = getattr(
+                    getattr(self, "_message_handler", None),
+                    "__self__",
+                    None,
+                )
+                session_key_fn = getattr(runner, "_session_key_for_source", None)
+                callback_session_key = session_key
+                if callable(session_key_fn):
+                    try:
+                        callback_session_key = str(session_key_fn(callback_source))
+                    except Exception as exc:
+                        logger.warning(
+                            "[%s] could not derive clarify callback session: %s",
+                            self.name,
+                            exc,
+                        )
+                        await query.answer(
+                            text="⛔ This prompt could not be validated."
+                        )
+                        return
+                    if callback_session_key != session_key:
+                        await query.answer(
+                            text="⛔ This prompt belongs to a different conversation."
+                        )
+                        return
+
+                callback_origin = {
+                    "platform": callback_source.platform.value,
+                    "chat_id": callback_source.chat_id,
+                    "thread_id": callback_source.thread_id,
+                    "user_id": callback_source.user_id,
+                }
 
                 if choice_token == "other":
                     # Flip into text-capture mode and tell the user to type
-                    # their answer.  The gateway's text-intercept will pick
-                    # up the next message in this session and resolve the
-                    # clarify.  Do NOT pop _clarify_state yet — we still
-                    # need it if the user is slow to respond and the entry
-                    # is cleared by something else.
-                    flipped = False
+                    # their answer. The strict primitive checks the same
+                    # session/chat/thread/user binding as numeric choices.
                     try:
-                        from tools.clarify_gateway import mark_awaiting_text
-                        flipped = mark_awaiting_text(clarify_id)
-                    except Exception as exc:
-                        logger.warning("[%s] mark_awaiting_text failed: %s", self.name, exc)
+                        from tools.clarify_gateway import mark_awaiting_text_for_origin
 
-                    if not flipped:
+                        action = mark_awaiting_text_for_origin(
+                            clarify_id,
+                            session_key=callback_session_key,
+                            origin=callback_origin,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "[%s] origin-bound mark_awaiting_text failed: %s",
+                            self.name,
+                            exc,
+                        )
+                        await query.answer(
+                            text="⛔ This prompt could not be validated."
+                        )
+                        return
+
+                    if action.status == "origin_mismatch":
+                        await query.answer(
+                            text="⛔ This prompt belongs to a different conversation."
+                        )
+                        return
+                    if action.status != "awaiting_text":
                         # Entry evicted (clarify_timeout) or gateway restarted
                         # between ask and tap — a typed answer would go nowhere.
                         self._clarify_state.pop(clarify_id, None)
@@ -6683,63 +6817,64 @@ class TelegramAdapter(BasePlatformAdapter):
                         pass
                     return
 
-                # Numeric choice → resolve immediately with the chosen text
+                # Numeric choice → atomically validate origin and index before
+                # resolving with the registered choice text.
                 try:
                     idx = int(choice_token)
                 except (ValueError, TypeError):
                     await query.answer(text="Invalid choice.")
                     return
 
-                # Look up the choice text from the entry registered in the
-                # clarify primitive.  Fall back to the index if the entry
-                # has been cleaned up (race with timeout / session reset).
-                resolved_text: Optional[str] = None
                 try:
-                    from tools.clarify_gateway import _entries as _clarify_entries  # type: ignore
-                    entry = _clarify_entries.get(clarify_id)
-                    if entry and entry.choices and 0 <= idx < len(entry.choices):
-                        resolved_text = entry.choices[idx]
-                except Exception:
-                    resolved_text = None
+                    from tools.clarify_gateway import resolve_gateway_clarify_choice
 
-                if resolved_text is None:
-                    # Race: entry vanished. Echo the index as a number so
-                    # the agent at least sees an intentional response
-                    # rather than nothing.
-                    resolved_text = f"choice {idx + 1}"
-
-                # Pop state and resolve
-                self._clarify_state.pop(clarify_id, None)
-                try:
-                    from tools.clarify_gateway import resolve_gateway_clarify
-                    resolved = resolve_gateway_clarify(clarify_id, resolved_text)
-                except Exception as exc:
-                    logger.error("[%s] resolve_gateway_clarify failed: %s", self.name, exc)
-                    resolved = False
-
-                if resolved:
-                    await query.answer(text=f"✓ {resolved_text[:60]}")
-                    try:
-                        await query.edit_message_text(
-                            text=f"❓ {_html.escape(query.message.text or '')}\n\n<b>{_html.escape(user_display)}:</b> {_html.escape(resolved_text)}",
-                            parse_mode=ParseMode.HTML,
-                            reply_markup=None,
-                        )
-                    except Exception:
-                        pass
-                    logger.info(
-                        "Telegram clarify button resolved (id=%s, choice=%r, user=%s)",
-                        clarify_id, resolved_text, user_display,
+                    action = resolve_gateway_clarify_choice(
+                        clarify_id,
+                        idx,
+                        session_key=callback_session_key,
+                        origin=callback_origin,
                     )
-                else:
-                    # Entry evicted (clarify_timeout) or gateway restarted
-                    # between ask and tap — surface this instead of leaving a
-                    # misleading ✓ on a button the agent will never receive.
+                except Exception as exc:
+                    logger.error(
+                        "[%s] origin-bound clarify resolve failed: %s",
+                        self.name,
+                        exc,
+                    )
+                    await query.answer(text="⛔ This prompt could not be validated.")
+                    return
+
+                if action.status == "origin_mismatch":
+                    await query.answer(
+                        text="⛔ This prompt belongs to a different conversation."
+                    )
+                    return
+                if action.status == "invalid_choice":
+                    await query.answer(text="Invalid choice.")
+                    return
+                if action.status != "resolved" or action.response is None:
+                    self._clarify_state.pop(clarify_id, None)
                     await self._notify_clarify_expired(query, user_display)
                     logger.warning(
-                        "Telegram clarify button: resolve_gateway_clarify returned False (id=%s)",
+                        "Telegram clarify button: strict resolver found no pending entry (id=%s)",
                         clarify_id,
                     )
+                    return
+
+                resolved_text = action.response
+                self._clarify_state.pop(clarify_id, None)
+                await query.answer(text=f"✓ {resolved_text[:60]}")
+                try:
+                    await query.edit_message_text(
+                        text=f"❓ {_html.escape(query.message.text or '')}\n\n<b>{_html.escape(user_display)}:</b> {_html.escape(resolved_text)}",
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=None,
+                    )
+                except Exception:
+                    pass
+                logger.info(
+                    "Telegram clarify button resolved (id=%s, choice=%r, user=%s)",
+                    clarify_id, resolved_text, user_display,
+                )
             return
 
         # --- Update prompt callbacks ---

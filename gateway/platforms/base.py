@@ -6,6 +6,7 @@ and implement the required methods.
 """
 
 import asyncio
+import copy
 import inspect
 import ipaddress
 import logging
@@ -2667,6 +2668,29 @@ def _invalidate_pending_stt_cache(event: MessageEvent) -> None:
             delattr(event, attr)
 
 
+def _processing_hook_events(event: MessageEvent) -> list[MessageEvent]:
+    """Return every original message represented by a merged pending event."""
+    grouped = getattr(event, "_processing_hook_events", None)
+    if isinstance(grouped, list) and grouped:
+        return grouped
+    # Debounce merging mutates the pending event's text and message_id. Keep a
+    # shallow snapshot so each original Telegram/Discord/etc. reaction still
+    # targets the message that actually arrived.
+    snapshot = copy.copy(event)
+    grouped = [snapshot]
+    setattr(event, "_processing_hook_events", grouped)
+    return grouped
+
+
+def _merge_processing_hook_events(existing: MessageEvent, incoming: MessageEvent) -> None:
+    """Preserve per-message lifecycle hooks when queue debounce merges turns."""
+    grouped = _processing_hook_events(existing)
+    for candidate in _processing_hook_events(incoming):
+        if all(candidate is not current for current in grouped):
+            grouped.append(candidate)
+    setattr(existing, "_processing_hook_events", grouped)
+
+
 def merge_pending_message_event(
     pending_messages: Dict[str, MessageEvent],
     session_key: str,
@@ -2693,6 +2717,7 @@ def merge_pending_message_event(
         incoming_has_media = bool(event.media_urls)
 
         if existing_is_photo and incoming_is_photo:
+            _merge_processing_hook_events(existing, event)
             existing.media_urls.extend(event.media_urls)
             existing.media_types.extend(event.media_types)
             if event.text:
@@ -2701,6 +2726,7 @@ def merge_pending_message_event(
             return
 
         if existing_has_media or incoming_has_media:
+            _merge_processing_hook_events(existing, event)
             if incoming_has_media:
                 existing.media_urls.extend(event.media_urls)
                 existing.media_types.extend(event.media_types)
@@ -2724,6 +2750,7 @@ def merge_pending_message_event(
             and getattr(existing, "message_type", None) == MessageType.TEXT
             and event.message_type == MessageType.TEXT
         ):
+            _merge_processing_hook_events(existing, event)
             if event.text:
                 existing.text = f"{existing.text}\n{event.text}" if existing.text else event.text
             return
@@ -5294,6 +5321,23 @@ class BasePlatformAdapter(ABC):
         except Exception as e:
             logger.warning("[%s] %s hook failed: %s", self.name, hook_name, e)
 
+    async def _run_processing_start_hooks(self, event: MessageEvent) -> None:
+        """Acknowledge each original message exactly once, including queued merges."""
+        for original in _processing_hook_events(event):
+            if getattr(original, "_processing_hook_started", False):
+                continue
+            await self._run_processing_hook("on_processing_start", original)
+            setattr(original, "_processing_hook_started", True)
+
+    async def _run_processing_complete_hooks(
+        self,
+        event: MessageEvent,
+        outcome: ProcessingOutcome,
+    ) -> None:
+        """Complete the reaction lifecycle for every message in a merged turn."""
+        for original in _processing_hook_events(event):
+            await self._run_processing_hook("on_processing_complete", original, outcome)
+
     @staticmethod
     def _is_retryable_error(error: Optional[str]) -> bool:
         """Return True if the error string looks like a transient network failure."""
@@ -5557,6 +5601,7 @@ class BasePlatformAdapter(ABC):
             )
             store[session_key] = state
         else:
+            _merge_processing_hook_events(state.event, event)
             if event.text:
                 state.event.text = (
                     f"{state.event.text}\n{event.text}"
@@ -6040,6 +6085,11 @@ class BasePlatformAdapter(ABC):
                 except Exception as e:
                     logger.error("[%s] Busy-session handler failed: %s", self.name, e, exc_info=True)
 
+            # Queue mode defers the agent turn, but receipt acknowledgement must
+            # still be immediate. The marker prevents a duplicate start hook
+            # when the queued event is eventually drained.
+            await self._run_processing_start_hooks(event)
+
             # Special case: photo bursts/albums frequently arrive as multiple near-
             # simultaneous messages. Queue them without interrupting the active run,
             # then process them immediately after the current task finishes.
@@ -6157,7 +6207,7 @@ class BasePlatformAdapter(ABC):
             )
         
         try:
-            await self._run_processing_hook("on_processing_start", event)
+            await self._run_processing_start_hooks(event)
 
             # Call the handler (this can take a while with tool calls)
             response = await self._message_handler(event)
@@ -6635,8 +6685,7 @@ class BasePlatformAdapter(ABC):
                 )
                 or ""
             )
-            await self._run_processing_hook(
-                "on_processing_complete",
+            await self._run_processing_complete_hooks(
                 event,
                 ProcessingOutcome.SUCCESS if processing_ok else ProcessingOutcome.FAILURE,
             )
@@ -6690,10 +6739,10 @@ class BasePlatformAdapter(ABC):
             outcome = ProcessingOutcome.CANCELLED
             if current_task is None or current_task not in self._expected_cancelled_tasks:
                 outcome = ProcessingOutcome.FAILURE
-            await self._run_processing_hook("on_processing_complete", event, outcome)
+            await self._run_processing_complete_hooks(event, outcome)
             raise
         except Exception as e:
-            await self._run_processing_hook("on_processing_complete", event, ProcessingOutcome.FAILURE)
+            await self._run_processing_complete_hooks(event, ProcessingOutcome.FAILURE)
             logger.error("[%s] Error handling message: %s", self.name, e, exc_info=True)
             # Send the error to the user so they aren't left with radio silence
             try:
