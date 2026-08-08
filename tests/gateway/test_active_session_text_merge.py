@@ -34,6 +34,7 @@ from gateway.platforms.base import (
     BasePlatformAdapter,
     MessageEvent,
     MessageType,
+    ProcessingOutcome,
     SendResult,
 )
 from gateway.session import SessionSource, build_session_key
@@ -107,6 +108,7 @@ def _make_adapter() -> BasePlatformAdapter:
     adapter._auto_tts_default = False
     adapter._auto_tts_enabled_chats = set()
     adapter._auto_tts_disabled_chats = set()
+    adapter._streaming_tts_completed_turns = set()
     adapter._typing_paused = set()
     return adapter
 
@@ -187,6 +189,43 @@ async def test_rapid_text_followups_accumulate_instead_of_replacing():
     pending = adapter._pending_messages[session_key]
     assert pending.text == "part two\npart three"
     assert not adapter._active_sessions[session_key].is_set()
+
+
+@pytest.mark.asyncio
+async def test_queued_followups_are_acknowledged_immediately_and_completed_together():
+    """Every message in a busy merged turn keeps its own reaction lifecycle."""
+    adapter = _make_adapter()
+    adapter._busy_text_debounce_seconds = 0.05
+    adapter.on_processing_start = AsyncMock()  # type: ignore[method-assign]
+    adapter.on_processing_complete = AsyncMock()  # type: ignore[method-assign]
+
+    first = _make_event("part one")
+    second = _make_event("part two")
+    session_key = build_session_key(first.source)
+    adapter._active_sessions[session_key] = asyncio.Event()
+
+    await adapter.handle_message(first)
+    await adapter.handle_message(second)
+
+    assert [call.args[0].message_id for call in adapter.on_processing_start.await_args_list] == [
+        "msg-part one",
+        "msg-part two",
+    ]
+
+    await asyncio.sleep(0.15)
+    pending = adapter._pending_messages.pop(session_key)
+    adapter._active_sessions.pop(session_key, None)
+    await adapter._process_message_background(pending, session_key)
+
+    assert adapter.on_processing_start.await_count == 2
+    assert [call.args[0].message_id for call in adapter.on_processing_complete.await_args_list] == [
+        "msg-part one",
+        "msg-part two",
+    ]
+    assert [call.args[1] for call in adapter.on_processing_complete.await_args_list] == [
+        ProcessingOutcome.SUCCESS,
+        ProcessingOutcome.SUCCESS,
+    ]
 
 
 @pytest.mark.asyncio

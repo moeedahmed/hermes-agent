@@ -5041,12 +5041,21 @@ class TurnRunner:
                 return ""
 
             clarify_id = _uuid.uuid4().hex[:10]
+            clarify_origin = {
+                "platform": ctx.source.platform.value,
+                "chat_id": ctx.source.chat_id,
+                # Explicit None distinguishes the root chat lane from a topic.
+                "thread_id": ctx.source.thread_id,
+            }
+            if ctx.source.user_id is not None:
+                clarify_origin["user_id"] = ctx.source.user_id
             _clarify_mod.register(
                 clarify_id=clarify_id,
                 session_key=ctx.session_key or "",
                 question=question,
                 choices=list(choices) if choices else None,
                 multi_select=bool(multi_select),
+                origin=clarify_origin,
             )
 
             # Pause typing — like approval, we don't want a "thinking..."
