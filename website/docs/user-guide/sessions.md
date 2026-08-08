@@ -755,6 +755,28 @@ Active sessions are never auto-pruned, regardless of age. Ended sessions are
 aged from their latest message, so a long-lived conversation used recently is
 not deleted merely because it began before the retention window.
 
+### Cross-profile reads
+
+`session_search` accepts a `profile` argument that opens another profile's
+`state.db` read-only. This is what makes the desktop's
+`@session:<profile>/<id>` links resolve when a session from one profile is
+referenced while an agent runs in another, so it is enabled by default.
+
+The parameter is available to any agent that has the `session_search`
+toolset, so profile isolation is otherwise policy-only. If a profile's agent
+must never read another profile's history — for example a shared or
+family-facing agent that could otherwise surface a private profile's
+sessions — turn it off for that profile:
+
+```yaml
+sessions:
+  allow_cross_profile_search: false
+```
+
+Reads of the profile's own sessions are unaffected. Disabling the whole
+`session_search` toolset via `agent.disabled_toolsets` also closes the path,
+at the cost of the agent's own history search.
+
 ### Manual Cleanup
 
 ```bash

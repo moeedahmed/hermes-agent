@@ -295,6 +295,23 @@ def _shape_message(
     return {k: v for k, v in entry.items() if v is not None or k in ("content",)}
 
 
+def _cross_profile_allowed() -> bool:
+    """Whether this profile may read another profile's ``state.db``.
+
+    Defaults to True so the desktop's ``@session:<profile>/<id>`` links keep
+    resolving.  A profile that must not read other profiles' history sets
+    ``sessions.allow_cross_profile_search: false``.  Fails open on a config
+    read error so a malformed config cannot silently disable a working link.
+    """
+    try:
+        from hermes_cli.config import cfg_get, load_config
+
+        return bool(cfg_get(load_config(), "sessions", "allow_cross_profile_search", default=True))
+    except Exception:
+        logging.debug("could not read sessions.allow_cross_profile_search", exc_info=True)
+        return True
+
+
 def _resolve_profile_db(profile: str):
     """Open another profile's ``state.db`` read-only, or None for the current one.
 
@@ -309,6 +326,12 @@ def _resolve_profile_db(profile: str):
 
     from hermes_cli import profiles as profiles_mod
     from hermes_state import SessionDB
+
+    if not _cross_profile_allowed():
+        raise ValueError(
+            "cross-profile session search is disabled for this profile "
+            "(sessions.allow_cross_profile_search is false)"
+        )
 
     canon = profiles_mod.normalize_profile_name(profile)
     profiles_mod.validate_profile_name(canon)

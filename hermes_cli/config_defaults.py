@@ -2744,6 +2744,15 @@ DEFAULT_CONFIG = {
         # even after pruning.  VACUUM blocks writes for a few seconds per
         # 100MB, so it only runs at startup, and only when prune deleted
         # ≥1 session.
+        # Allow ``session_search(profile=...)`` to read another profile's
+        # state.db.  The desktop's ``@session:<profile>/<id>`` links carry a
+        # source profile, so this defaults to true to keep those links
+        # resolvable.  Set false on a profile whose agent must never read
+        # another profile's history — e.g. a shared/family-facing agent that
+        # would otherwise be able to surface a private profile's sessions.
+        # Profile isolation is otherwise policy-only: the parameter is
+        # available to every agent that has the session_search toolset.
+        "allow_cross_profile_search": True,
         "vacuum_after_prune": True,
         # Minimum days between successful VACUUM rewrites. Pruning can still
         # run on its normal cadence while SQLite reuses the freed pages.
