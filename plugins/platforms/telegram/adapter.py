@@ -967,6 +967,87 @@ class TelegramAdapter(BasePlatformAdapter):
             thread_id=str(thread_id) if thread_id is not None else None,
         )
 
+    async def _resume_parked_approval(
+        self,
+        session_key: str,
+        choice: str,
+        *,
+        query_chat_id: Any = None,
+        query_chat_type: Any = None,
+        query_thread_id: Any = None,
+        query_user_name: Optional[str] = None,
+        caller_id: str = "",
+    ) -> bool:
+        """Honour an approval whose wait already expired, and re-run the work.
+
+        Returns True when a parked request was found and a resuming turn was
+        dispatched.  False means nothing was parked and the caller should report
+        the approval as expired exactly as it did before.
+
+        The caller must already have authorised the clicking user — this runs
+        a command that was previously gated, so it inherits the same trust
+        boundary as a live approval tap.
+        """
+        try:
+            from tools import parked_approvals
+            from tools.approval import approve_session, approve_permanent
+        except Exception:
+            logger.debug("Parked-approval resume unavailable", exc_info=True)
+            return False
+
+        record = parked_approvals.take(session_key)
+        if not record:
+            return False
+
+        # Pre-authorise the pattern, otherwise the replayed work would stop at
+        # the very prompt the user just answered.
+        keys = [k for k in (record.get("pattern_keys") or []) if k]
+        if not keys and record.get("pattern_key"):
+            keys = [record["pattern_key"]]
+        for key in keys:
+            try:
+                approve_session(session_key, key)
+                if choice == "always":
+                    approve_permanent(key)
+            except Exception:
+                logger.debug("Could not pre-authorise %s", key, exc_info=True)
+
+        description = record.get("description") or record.get("command") or ""
+
+        try:
+            from gateway.platforms.base import MessageEvent
+
+            source = self._callback_session_source(
+                str(caller_id or ""),
+                chat_id=str(query_chat_id) if query_chat_id is not None else None,
+                chat_type=str(query_chat_type) if query_chat_type is not None else None,
+                thread_id=str(query_thread_id) if query_thread_id is not None else None,
+                user_name=query_user_name,
+            )
+            event = MessageEvent(
+                text=(
+                    "I approved the action you were waiting on, but the approval "
+                    "window had already expired so that run ended. The action is "
+                    "now pre-authorised — please pick up from there and continue.\n\n"
+                    f"Approved action: {description}"
+                ),
+                user_id=str(caller_id or "") or None,
+                user_name=query_user_name,
+                source=source,
+            )
+            await self.handle_message(event)
+        except Exception:
+            logger.warning(
+                "Parked approval %s was authorised but could not be resumed",
+                record.get("id"), exc_info=True,
+            )
+            return False
+
+        logger.info(
+            "Resumed parked approval %s for session %s", record.get("id"), session_key,
+        )
+        return True
+
     def _is_callback_user_authorized(
         self,
         user_id: str,
@@ -5640,6 +5721,14 @@ class TelegramAdapter(BasePlatformAdapter):
 
             # Store session_key keyed by approval_id for the callback handler
             self._approval_state[approval_id] = session_key
+            # Mirror the mapping to disk so a tap that lands after a gateway
+            # restart can still resolve its session instead of being rejected
+            # as already-resolved (the in-memory dict above starts empty).
+            try:
+                from tools import parked_approvals
+                parked_approvals.remember_route(approval_id, session_key)
+            except Exception:
+                logger.debug("Could not persist approval route", exc_info=True)
 
             return SendResult(success=True, message_id=str(msg.message_id))
         except Exception as e:
@@ -6544,6 +6633,16 @@ class TelegramAdapter(BasePlatformAdapter):
 
                 session_key = self._approval_state.pop(approval_id, None)
                 if not session_key:
+                    # The in-memory map is empty after a gateway restart, which
+                    # would reject a perfectly valid tap as already-resolved.
+                    # Fall back to the persisted route so the tap still finds
+                    # its session and can be honoured from the parked store.
+                    try:
+                        from tools import parked_approvals
+                        session_key = parked_approvals.recall_route(approval_id)
+                    except Exception:
+                        logger.debug("Could not recall approval route", exc_info=True)
+                if not session_key:
                     await query.answer(text="This approval has already been resolved.")
                     return
 
@@ -6577,11 +6676,42 @@ class TelegramAdapter(BasePlatformAdapter):
                     label = label_map.get(choice, "Resolved")
                     edit_text = f"{label} by {user_display}"
                 else:
-                    label = "⌛ Approval expired"
-                    edit_text = (
-                        f"{label} — no command was waiting. "
-                        f"It already timed out (and was denied) or was resolved elsewhere."
-                    )
+                    # Nothing was waiting in memory. Either the wait expired or
+                    # the gateway restarted — in both cases the request may have
+                    # been parked, so an approving tap can still be honoured and
+                    # the work re-dispatched rather than silently dropped.
+                    resumed = False
+                    if choice != "deny":
+                        resumed = await self._resume_parked_approval(
+                            session_key,
+                            choice,
+                            query_chat_id=query_chat_id,
+                            query_chat_type=query_chat_type,
+                            query_thread_id=query_thread_id,
+                            query_user_name=query_user_name,
+                            caller_id=caller_id,
+                        )
+                    if resumed:
+                        label = "✅ Approved — resuming"
+                        edit_text = (
+                            f"{label} by {user_display}. The original wait had already "
+                            f"expired, so the work is being re-run now."
+                        )
+                        count = 1  # resume typing below, as for a live approval
+                    else:
+                        label = "⌛ Approval expired"
+                        edit_text = (
+                            f"{label} — no command was waiting. "
+                            f"It already timed out (and was denied) or was resolved elsewhere."
+                        )
+
+                # The approval is finished either way; drop its persisted route
+                # so the store doesn't accumulate entries for dead buttons.
+                try:
+                    from tools import parked_approvals
+                    parked_approvals.forget_route(approval_id)
+                except Exception:
+                    logger.debug("Could not forget approval route", exc_info=True)
 
                 await query.answer(text=label)
 

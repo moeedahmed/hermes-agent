@@ -2589,6 +2589,14 @@ def clear_session(session_key: str) -> None:
         # immediately so the old run can unwind instead of idling until timeout.
         entry.result = "deny"
         entry.event.set()
+    # Parked approvals are scoped to the conversation that raised them, so a
+    # session boundary (/new, /reset) must drop them too — otherwise a tap on
+    # a stale button could resume old work into an unrelated conversation.
+    try:
+        from tools import parked_approvals
+        parked_approvals.clear(session_key)
+    except Exception:
+        logger.debug("Could not clear parked approvals", exc_info=True)
     _release_permission_mode_dependents(session_key)
 
 
@@ -3718,6 +3726,18 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict,
     # mean the user never responded; report that explicitly so plugins can
     # distinguish timeout from explicit deny.
     _outcome = "timeout" if not resolved else (choice if choice else "timeout")
+
+    # A timed-out wait leaves the user holding live buttons whose agent thread
+    # has already unwound. Park the request so a tap that lands later can still
+    # honour the answer and resume the work, instead of resolving nothing and
+    # reporting it expired. An interrupt (/stop, /new) resolves as an explicit
+    # deny above and is deliberately not parked — the user ended that turn.
+    if _outcome == "timeout":
+        try:
+            from tools import parked_approvals
+            parked_approvals.park(session_key, approval_data)
+        except Exception:
+            logger.debug("Could not park expired approval", exc_info=True)
     _fire_approval_hook(
         "post_approval_response",
         command=command,
