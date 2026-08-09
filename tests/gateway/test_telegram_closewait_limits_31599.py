@@ -74,18 +74,19 @@ def _make_adapter() -> TelegramAdapter:
     return TelegramAdapter(PlatformConfig(enabled=True, token="test-token"))
 
 
-def _drive_connect(monkeypatch, *, proxy_url):
+def _drive_connect(monkeypatch, *, proxy_url, fallback_ips=()):
     """Run connect() far enough to build the HTTPXRequests, then abort.
 
     Returns the list of recorded _RecordingHTTPXRequest instances.
     """
     _RecordingHTTPXRequest.instances = []
 
-    # No DoH auto-discovery → exercise the proxy / plain branches, not fallback.
-    async def _no_fallback():
-        return []
+    # Deterministic discovery result selects proxy/plain or fallback branch.
+    async def _fallbacks():
+        return list(fallback_ips)
 
-    monkeypatch.setattr(tg_adapter, "discover_fallback_ips", _no_fallback)
+    monkeypatch.delenv("HERMES_TELEGRAM_HTTP_POOL_SIZE", raising=False)
+    monkeypatch.setattr(tg_adapter, "discover_fallback_ips", _fallbacks)
     monkeypatch.setattr(
         tg_adapter, "resolve_proxy_url", lambda *a, **k: proxy_url
     )
@@ -150,13 +151,39 @@ def _assert_keepalive_tight(instances):
         assert limits.max_connections is not None and limits.max_connections > 0
 
 
+def _assert_process_safe_pool_bound(instances, maximum):
+    """One Telegram pool must leave descriptor headroom for the gateway."""
+    assert instances
+    for inst in instances:
+        limits = inst.kwargs.get("httpx_kwargs", {}).get("limits")
+        assert limits.max_connections <= maximum, (
+            f"Telegram pool allows {limits.max_connections} sockets, exceeding "
+            f"the process-safe bound of {maximum} under macOS RLIMIT_NOFILE=256."
+        )
+
+
 def test_proxy_branch_general_pool_has_tight_keepalive(monkeypatch):
     """The proxy path the #31599 reporter hit must wire tuned limits."""
     instances = _drive_connect(monkeypatch, proxy_url="http://127.0.0.1:9/")
     # Both the general request pool and the get_updates pool are built here.
     assert len(instances) >= 2
     _assert_keepalive_tight(instances)
+    _assert_process_safe_pool_bound(instances, maximum=32)
     # Sanity: the proxy was actually threaded through (we're on the proxy branch).
     assert any(inst.kwargs.get("proxy") == "http://127.0.0.1:9/" for inst in instances)
 
 
+def test_fallback_inner_pools_keep_their_hard_socket_cap(monkeypatch):
+    """Each primary/fallback inner pool must stay below the process FD limit."""
+    instances = _drive_connect(
+        monkeypatch,
+        proxy_url=None,
+        fallback_ips=("149.154.167.220", "149.154.167.221"),
+    )
+    assert len(instances) >= 2
+    for inst in instances:
+        transport = inst.kwargs["httpx_kwargs"]["transport"]
+        limits = transport._transport_kwargs["limits"]
+        assert limits.max_connections <= 8
+        assert limits.max_keepalive_connections <= 4
+        assert limits.keepalive_expiry < 5.0

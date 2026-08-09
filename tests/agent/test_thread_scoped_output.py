@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 
+import agent.thread_scoped_output as thread_output
 from agent.thread_scoped_output import thread_scoped_silence
 
 
@@ -94,3 +95,51 @@ def test_repeated_contexts_never_write_to_a_closed_sink():
             sys.stdout.fileno()
     finally:
         sys.stdout = original
+
+
+def test_proxy_reinstall_reuses_one_process_sink():
+    """Temporary global redirects must not leak one devnull FD per reinstall."""
+    original_stdout = sys.stdout
+    original_stderr = sys.stderr
+    original_installed = dict(thread_output._installed)
+    original_sink = thread_output._shared_sink
+    created_sinks = []
+    try:
+        thread_output._installed.clear()
+        thread_output._shared_sink = None
+        sys.stdout = io.StringIO()
+        sys.stderr = io.StringIO()
+
+        with thread_scoped_silence():
+            first_out = thread_output._installed["stdout"]
+            first_err = thread_output._installed["stderr"]
+            created_sinks.extend((first_out._sink, first_err._sink))
+
+        # Simulate a process-global redirect temporarily displacing both
+        # proxies while a different background worker enters silence.
+        sys.stdout = io.StringIO()
+        sys.stderr = io.StringIO()
+        with thread_scoped_silence():
+            second_out = thread_output._installed["stdout"]
+            second_err = thread_output._installed["stderr"]
+            created_sinks.extend((second_out._sink, second_err._sink))
+
+        assert first_out is not second_out
+        assert first_err is not second_err
+        assert first_out._sink is first_err._sink
+        assert second_out._sink is first_out._sink
+        assert second_err._sink is first_out._sink
+    finally:
+        sys.stdout = original_stdout
+        sys.stderr = original_stderr
+        thread_output._installed.clear()
+        thread_output._installed.update(original_installed)
+        test_sink = thread_output._shared_sink
+        thread_output._shared_sink = original_sink
+        for sink in {id(s): s for s in [*created_sinks, test_sink] if s is not None}.values():
+            if sink is original_sink:
+                continue
+            try:
+                sink.close()
+            except Exception:
+                pass

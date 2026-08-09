@@ -30,6 +30,11 @@ _install_lock = threading.Lock()
 # Maps the proxy we installed for a given attribute ("stdout"/"stderr") so we
 # never double-wrap and so we can recover the original stream.
 _installed: dict[str, "_ThreadRoutingStream"] = {}
+# One process-lifetime sink shared by every proxy generation. A process-global
+# redirect can temporarily displace our proxy, which requires a replacement
+# proxy when the next worker enters. Opening a sink per replacement leaked one
+# /dev/null descriptor per background review until the gateway hit EMFILE.
+_shared_sink: TextIO | None = None
 
 
 class _ThreadRoutingStream:
@@ -106,6 +111,7 @@ class _ThreadRoutingStream:
 
 def _ensure_installed(attr: str, passthrough: TextIO) -> "_ThreadRoutingStream":
     """Install (idempotently) a routing proxy as ``sys.<attr>`` and return it."""
+    global _shared_sink
     with _install_lock:
         proxy = _installed.get(attr)
         current = getattr(sys, attr, None)
@@ -115,8 +121,9 @@ def _ensure_installed(attr: str, passthrough: TextIO) -> "_ThreadRoutingStream":
         # global redirect_stdout is active, route non-silenced threads to that
         # stream to preserve the old behavior.
         passthrough = current if current is not None else passthrough
-        sink = open(os.devnull, "w", encoding="utf-8")
-        proxy = _ThreadRoutingStream(passthrough, sink)
+        if _shared_sink is None or _shared_sink.closed:
+            _shared_sink = open(os.devnull, "w", encoding="utf-8")
+        proxy = _ThreadRoutingStream(passthrough, _shared_sink)
         setattr(sys, attr, proxy)
         _installed[attr] = proxy
         return proxy

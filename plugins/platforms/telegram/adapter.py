@@ -3781,7 +3781,11 @@ class TelegramAdapter(BasePlatformAdapter):
                     return default
 
             request_kwargs = {
-                "connection_pool_size": _env_int("HERMES_TELEGRAM_HTTP_POOL_SIZE", 512),
+                # Two PTB pools share one gateway process whose macOS launchd
+                # soft limit is commonly 256 descriptors. The old default of
+                # 512 per pool let a network interruption exhaust the entire
+                # process before httpx could recycle CLOSE_WAIT sockets.
+                "connection_pool_size": _env_int("HERMES_TELEGRAM_HTTP_POOL_SIZE", 32),
                 "pool_timeout": _env_float("HERMES_TELEGRAM_HTTP_POOL_TIMEOUT", 8.0),
                 "connect_timeout": _env_float("HERMES_TELEGRAM_HTTP_CONNECT_TIMEOUT", 10.0),
                 "read_timeout": _env_float("HERMES_TELEGRAM_HTTP_READ_TIMEOUT", 20.0),
@@ -3869,7 +3873,22 @@ class TelegramAdapter(BasePlatformAdapter):
                 # route this through `_with_limits`, httpx would discard it.
                 _transport_kwargs: dict = {}
                 if _pool_limits is not None:
-                    _transport_kwargs["limits"] = _pool_limits
+                    # A custom transport bypasses the outer HTTPXRequest pool.
+                    # Keep every lazily-created primary/fallback inner pool at
+                    # TelegramFallbackTransport's hard 8/4 socket cap while
+                    # retaining the shared aggressive keepalive expiry.
+                    _fallback_defaults = TelegramFallbackTransport._POOL_LIMITS
+                    _transport_kwargs["limits"] = _httpx.Limits(
+                        max_connections=min(
+                            _pool_limits.max_connections or 8,
+                            _fallback_defaults.max_connections or 8,
+                        ),
+                        max_keepalive_connections=min(
+                            _pool_limits.max_keepalive_connections or 4,
+                            _fallback_defaults.max_keepalive_connections or 4,
+                        ),
+                        keepalive_expiry=_pool_limits.keepalive_expiry,
+                    )
                 request = HTTPXRequest(
                     **request_kwargs,
                     httpx_kwargs={
